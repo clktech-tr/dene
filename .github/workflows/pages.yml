@@ -1,0 +1,111 @@
+name: Web Yayını (GitHub Pages)
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      page_url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Site dosyalarını hazırla
+        run: |
+          mkdir _site
+          tar --exclude=./_site --exclude=./.git --exclude=./.github --exclude=./node_modules -cf - . | tar -xf - -C _site
+          touch _site/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  smoke:
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Yayını açılış testinden geçir
+        env:
+          SITE_URL: ${{ needs.deploy.outputs.page_url }}
+        run: |
+          mkdir -p .smoke && cd .smoke
+          npm init -y > /dev/null
+          npm install playwright-core@1.49.1 > /dev/null 2>&1
+          CH=$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)
+          if [ -z "$CH" ]; then npx playwright-core install --with-deps chromium; fi
+          cat > smoke.mjs <<'CSEOF'
+          import { chromium } from 'playwright-core';
+          const url = process.env.SITE_URL;
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+          const fails = [], warns = [];
+          let ok = false, code = 0;
+          for (let i = 0; i < 30; i++) {
+            try { const r = await fetch(url, { redirect: 'follow' }); code = r.status; if (r.ok) { ok = true; break; } } catch (e) { code = 0; }
+            await sleep(5000);
+          }
+          if (!ok) { console.log('SMOKE FAIL: Adres yanıt vermedi (HTTP ' + code + '): ' + url); process.exit(1); }
+          const b = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ['--no-sandbox'] });
+          const ctx = await b.newContext({ viewport: { width: 390, height: 800 } });
+          const p = await ctx.newPage();
+          const origin = new URL(url).origin, errs = [], bad = [], cons = [];
+          p.on('pageerror', e => errs.push(String(e.message).slice(0, 200)));
+          p.on('console', m => { if (m.type() === 'error') cons.push(m.text().slice(0, 160)); });
+          p.on('response', r => { const u = r.url(); if (u.startsWith(origin) && r.status() >= 400 && !/favicon\.ico/.test(u)) bad.push(r.status() + ' ' + u); });
+          await p.goto(url, { waitUntil: 'networkidle', timeout: 45000 }).catch(e => errs.push('Sayfa yüklenemedi: ' + String(e.message).slice(0, 120)));
+          await p.waitForTimeout(1500);
+          const info = await p.evaluate(() => { const r = document.getElementById('root'); return { kids: document.body ? document.body.querySelectorAll('*').length : 0, text: ((document.body && document.body.innerText) || '').trim().length, root: r ? r.childElementCount : -1, w: document.documentElement.scrollWidth, vw: innerWidth, vp: !!document.querySelector('meta[name=viewport]'), title: document.title, desc: !!document.querySelector('meta[name=description]'), og: !!document.querySelector('meta[property="og:title"]') }; });
+          await p.screenshot({ path: 'smoke.png' }).catch(() => {});
+          if (info.kids < 5 || (info.text === 0 && info.root <= 0)) fails.push('Sayfa boş görünüyor (içerik çizilmedi)');
+          else if (info.root === 0) fails.push('React kök alanı (#root) boş: uygulama çalışmadı');
+          errs.forEach(e => fails.push('Çalışma hatası: ' + e));
+          bad.slice(0, 6).forEach(e => fails.push('Dosya bulunamadı: ' + e));
+          cons.slice(0, 3).forEach(e => warns.push('Konsol hatası: ' + e));
+          if (!info.vp) warns.push('Sayfada viewport meta etiketi yok (telefonda küçük görünür)');
+          if (info.w > info.vw + 4) warns.push('Telefon genişliğinde yatay taşma var');
+          if (!info.title) warns.push('Sayfa başlığı (title) yok');
+          if (!info.desc || !info.og) warns.push('Arama/paylaşım etiketleri eksik (description, og:title)');
+          const mf = await fetch(new URL('manifest.webmanifest', url)).catch(() => null);
+          if (!mf || !mf.ok) warns.push('manifest.webmanifest bulunamadı (ana ekrana eklenemez)');
+          const sw = await fetch(new URL('sw.js', url)).catch(() => null);
+          if (sw && sw.ok) {
+            const ready = await p.evaluate(async () => { try { return !!(await Promise.race([navigator.serviceWorker.ready, new Promise(r => setTimeout(() => r(null), 8000))])); } catch (e) { return false; } });
+            if (!ready) warns.push('Service Worker etkinleşmedi (çevrimdışı çalışmaz)');
+            else {
+              await p.reload({ waitUntil: 'networkidle' }).catch(() => {});
+              await ctx.setOffline(true);
+              let off = false;
+              try { await p.reload({ timeout: 15000 }); await p.waitForTimeout(500); off = await p.evaluate(() => !!document.body && document.body.querySelectorAll('*').length > 4); } catch (e) {}
+              await ctx.setOffline(false);
+              const cached = await p.evaluate(async () => (await caches.keys()).length).catch(() => 0);
+              if (off && cached > 0) console.log('SMOKE OK: çevrimdışı açılış çalışıyor'); else warns.push('İnternet yokken sayfa açılmadı (çevrimdışı önbellek çalışmıyor)');
+            }
+          }
+          for (const w of warns) console.log('SMOKE WARN: ' + w);
+          await b.close();
+          if (fails.length) { for (const f of fails) console.log('SMOKE FAIL: ' + f); process.exit(1); }
+          console.log('SMOKE OK: ' + url + ' (' + info.kids + ' öğe, başlık: ' + info.title + ')');
+          CSEOF
+          CHROME_PATH="$CH" node smoke.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acilis-ekran-goruntusu
+          path: .smoke/smoke.png
+          if-no-files-found: ignore

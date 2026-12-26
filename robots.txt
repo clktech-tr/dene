@@ -1,0 +1,4 @@
+# CodeStudio tarafından üretildi (kendin düzenlersen bu satırı sil)
+User-agent: *
+Allow: /
+Sitemap: https://clktech-tr.github.io/dene/sitemap.xml
