@@ -1,2 +1,0 @@
-# dene
-CodeStudio ile oluşturuldu
